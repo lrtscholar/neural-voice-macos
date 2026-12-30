@@ -39,7 +39,7 @@ private struct MenuBarContentView: View {
                 Label("Kokoro Voice", systemImage: "waveform")
                     .font(.headline)
                 Spacer()
-                Text("v2.1 MLX")
+                Text("v2.2 MLX")
                     .font(.caption2.monospaced())
                     .foregroundStyle(.secondary)
             }

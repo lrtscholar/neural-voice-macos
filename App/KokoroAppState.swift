@@ -91,6 +91,62 @@ final class KokoroAppState: NSObject, ObservableObject {
         persistConfig(note: "Updated Kokoro Custom live blend")
     }
 
+    var activeVoiceSuffix: String {
+        selectedVoiceIdentifier.split(separator: ".").last.map(String.init) ?? config.selectedVoiceSuffix
+    }
+
+    var activeVoiceTuning: VoiceTuningSettings {
+        let suffix = activeVoiceSuffix
+        let fallbackSpeed: Float = suffix == "custom" ? config.customVoice.clampedSpeed : 0.98
+        return config.effectiveTuning(forVoiceSuffix: suffix, fallbackBaseSpeed: fallbackSpeed)
+    }
+
+    func applyPresetToSelectedVoice(_ preset: VoicePresetDefinition) {
+        let suffix = activeVoiceSuffix
+        config.voiceSettings[suffix] = preset.settings
+        persistConfig(note: "Applied '\(preset.name)' preset to \(selectedVoice?.name ?? suffix)")
+    }
+
+    func updateSelectedVoiceTuning(_ transform: (inout VoiceTuningSettings) -> Void) {
+        let suffix = activeVoiceSuffix
+        var current = activeVoiceTuning
+        transform(&current)
+        current.presetID = "custom"
+        config.voiceSettings[suffix] = current
+        persistConfig(note: "Saved custom settings for \(selectedVoice?.name ?? suffix)")
+    }
+
+    func resetSelectedVoiceTuning() {
+        let suffix = activeVoiceSuffix
+        config.voiceSettings.removeValue(forKey: suffix)
+        persistConfig(note: "Reset \(selectedVoice?.name ?? suffix) to inherit global \(config.latencyProfile.displayName) profile")
+    }
+
+    func updateAccuracy(_ transform: (inout AccuracySettings) -> Void) {
+        var acc = config.accuracy
+        transform(&acc)
+        guard acc != config.accuracy else { return }
+        config.accuracy = acc
+        persistConfig(note: "Updated accuracy & pronunciation rules")
+    }
+
+    func setPronunciationOverride(term: String, spoken: String) {
+        let cleanTerm = term.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanSpoken = spoken.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanTerm.isEmpty, !cleanSpoken.isEmpty else { return }
+        config.accuracy.pronunciationOverrides[cleanTerm] = cleanSpoken
+        persistConfig(note: "Saved pronunciation: \(cleanTerm) → \(cleanSpoken)")
+    }
+
+    func removePronunciationOverride(term: String) {
+        config.accuracy.pronunciationOverrides.removeValue(forKey: term)
+        persistConfig(note: "Removed pronunciation override: \(term)")
+    }
+
+    func normalizedPreviewText(for text: String? = nil) -> String {
+        SSML.plainText(from: text ?? sampleText, accuracy: config.accuracy)
+    }
+
     func selectVoice(identifier: String) {
         selectedVoiceIdentifier = identifier
         if let suffix = identifier.split(separator: ".").last {

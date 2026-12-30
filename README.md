@@ -1,4 +1,4 @@
-# KokoroVoice v2.1 — Native Mac Edition (`neural-voice-macos`)
+# KokoroVoice v2.2 — Native Mac Edition (`neural-voice-macos`)
 
 **100% native, 100% offline Apple Silicon neural System Voice for macOS.**
 
@@ -17,10 +17,12 @@ Zero Python, zero local HTTP servers, zero network entitlements, zero cross-plat
   - Prosody-safe opening split: splits long comma-less sentences at natural conjunction/breath word boundaries before falling back to spaces.
 - **True Live Sandboxed IPC** (`~/Library/Application Support/KokoroVoice/config.json`):
   - Uses POSIX `getpwuid(getuid())` + atomic JSON writes + `mtime`-checked reload on every utterance so changes made in the Main Window or Menu Bar Extra take effect immediately inside `KokoroVoiceExtension.appex` with zero restarts.
-- **3 Native Apple Silicon Efficiency & Latency Profiles**:
+- **3 Native Apple Silicon Efficiency & Latency Profiles** + **Per-Voice Presets & Advanced Settings (v2.2)**:
   - **Ultra-Low (`ultra-low`)**: `48`-char opening clause, `160`-char max chunk, `10 ms` lead, `150 ms` sentence pause, `64 MB` `MLX.GPU` cache cap (ideal for VoiceOver & low-RAM Macs)
   - **Balanced (`balanced`, default)**: `90`-char opening clause, `280`-char max chunk, `20 ms` lead, `240 ms` sentence pause, `420 ms` paragraph pause, `256 MB` `MLX.GPU` cache cap
   - **Studio (`studio`)**: `180`-char opening clause, `420`-char max chunk, `35 ms` lead, `300 ms` sentence pause, `520 ms` paragraph pause, `512 MB` `MLX.GPU` cache cap (books & long-form narration)
+  - **Independent Per-Voice Tuning**: 5 curated presets per voice (*Instant VoiceOver*, *Natural Daily*, *Studio Narration*, *Technical Docs*, *Audiobook Warm*) plus per-voice sliders for speed, chunk budgets, sentence pause, seam fade, and Metal cache limit.
+- **Speech Accuracy & Live Pronunciation Dictionary (v2.2)**: Toggle expansion of technical units (`24 kHz`, `48 GB`, `896 GB/s`, `90 ms`), currency (`$19.99`, `$1.2B`), version numbers (`v2.2.0`), tech acronyms (`macOS`, `VRAM`, `CUDA`, `MLX`, `ONNX`), optional `snake_case`/`camelCase` splitting, URL simplification, and custom whole-word `term → spoken` overrides — with live spoken-text preview inside the app and instant reload via `config.json`.
 - **Native macOS Menu Bar Extra**: 1-click Latency Profile switching, active voice / custom blend picker, **Speak Clipboard**, last TTFA/RTF readout, and quick link to Spoken Content settings.
 - **100% Offline Privacy**: Strictly sandboxed (`com.apple.security.app-sandbox: true`) with **no** `com.apple.security.network.client` entitlement.
 

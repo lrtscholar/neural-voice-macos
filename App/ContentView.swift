@@ -14,12 +14,18 @@ import SwiftUI
 struct ContentView: View {
     @ObservedObject var state: KokoroAppState
 
+    @State private var lexTerm: String = ""
+    @State private var lexSpoken: String = ""
+    @State private var showNormalizedPreview = false
+
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 headerSection
                 statusSection
                 latencyProfileSection
+                perVoiceSettingsSection
+                accuracyAndPronunciationSection
                 customVoiceBlenderSection
                 previewAndBenchmarkSection
                 systemVoiceSection
@@ -39,7 +45,7 @@ struct ContentView: View {
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
                     Text("Kokoro Voice")
                         .font(.largeTitle.bold())
-                    Text("v2.1 · Native Mac")
+                    Text("v2.2 · Native Mac")
                         .font(.callout)
                         .foregroundStyle(.secondary)
                 }
@@ -133,6 +139,202 @@ struct ContentView: View {
                 Text("Active: \(p.displayName) · Lead silence \(Int(p.leadingSilenceMs)) ms · Sentence pause \(Int(p.sentenceTrailingMs)) ms · Paragraph pause \(Int(p.paragraphTrailingMs)) ms · Seam fade \(Int(p.seamFadeMs)) ms")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+            }
+            .padding(4)
+        }
+    }
+
+    // MARK: - Per-Voice Presets & Advanced Settings (v2.2)
+
+    private var perVoiceSettingsSection: some View {
+        let tuning = state.activeVoiceTuning
+        let hasOverride = state.config.voiceSettings[state.activeVoiceSuffix] != nil
+        return GroupBox("Per-Voice Presets & Advanced Settings (\(state.selectedVoice?.name ?? state.activeVoiceSuffix))") {
+            VStack(alignment: .leading, spacing: 10) {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(VoicePresetDefinition.all) { preset in
+                            let isActive = hasOverride && tuning.presetID == preset.id
+                            Button {
+                                state.applyPresetToSelectedVoice(preset)
+                            } label: {
+                                Text(preset.name)
+                                    .font(.caption.weight(.semibold))
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 5)
+                                    .background(isActive ? Color.accentColor : Color.secondary.opacity(0.12))
+                                    .foregroundStyle(isActive ? .white : .primary)
+                                    .clipShape(Capsule())
+                            }
+                            .buttonStyle(.plain)
+                            .help(preset.summary)
+                        }
+                        if hasOverride {
+                            Button("Inherit Global") {
+                                state.resetSelectedVoiceTuning()
+                            }
+                            .font(.caption)
+                        }
+                    }
+                }
+
+                HStack(spacing: 16) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Base Speed: \(String(format: "%.2f×", tuning.clampedSpeed))")
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(.secondary)
+                        Slider(value: Binding(
+                            get: { Double(tuning.clampedSpeed) },
+                            set: { val in state.updateSelectedVoiceTuning { $0.baseSpeed = Float(val) } }
+                        ), in: 0.75...1.35, step: 0.01)
+                    }
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Opening Chunk: \(tuning.firstChunkChars) chars")
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(.secondary)
+                        Slider(value: Binding(
+                            get: { Double(tuning.firstChunkChars) },
+                            set: { val in state.updateSelectedVoiceTuning { $0.firstChunkChars = Int(val) } }
+                        ), in: 35...220, step: 5)
+                    }
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Max Chunk: \(tuning.maxChunkChars) chars")
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(.secondary)
+                        Slider(value: Binding(
+                            get: { Double(tuning.maxChunkChars) },
+                            set: { val in state.updateSelectedVoiceTuning { $0.maxChunkChars = Int(val) } }
+                        ), in: 100...460, step: 10)
+                    }
+                }
+
+                HStack(spacing: 16) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Sentence Pause: \(Int(tuning.sentenceTrailingMs)) ms")
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(.secondary)
+                        Slider(value: Binding(
+                            get: { tuning.sentenceTrailingMs },
+                            set: { val in state.updateSelectedVoiceTuning { $0.sentenceTrailingMs = val } }
+                        ), in: 80...520, step: 10)
+                    }
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Seam Fade: \(Int(tuning.seamFadeMs)) ms")
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(.secondary)
+                        Slider(value: Binding(
+                            get: { tuning.seamFadeMs },
+                            set: { val in state.updateSelectedVoiceTuning { $0.seamFadeMs = val } }
+                        ), in: 0...20, step: 1)
+                    }
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Metal Cache: \(tuning.clampedCacheMB) MB")
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(.secondary)
+                        Slider(value: Binding(
+                            get: { Double(tuning.clampedCacheMB) },
+                            set: { val in state.updateSelectedVoiceTuning { $0.mlxCacheLimitMB = Int(val) } }
+                        ), in: 64...512, step: 64)
+                    }
+                }
+
+                Text(hasOverride
+                     ? "Per-voice override active for \(state.activeVoiceSuffix) (preset: \(tuning.presetID)). Saved independently per voice."
+                     : "Inheriting global \(state.config.latencyProfile.displayName) profile. Click a preset or drag any slider to customize this voice.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            .padding(4)
+        }
+    }
+
+    // MARK: - Accuracy & Pronunciation Lexicon (v2.2)
+
+    private var accuracyAndPronunciationSection: some View {
+        GroupBox("Speech Accuracy & Pronunciation Dictionary (Live)") {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 14) {
+                    Toggle("Units (kHz/GB/ms)", isOn: Binding(
+                        get: { state.config.accuracy.expandUnits },
+                        set: { v in state.updateAccuracy { $0.expandUnits = v } }
+                    ))
+                    Toggle("Currency ($19.99)", isOn: Binding(
+                        get: { state.config.accuracy.expandCurrency },
+                        set: { v in state.updateAccuracy { $0.expandCurrency = v } }
+                    ))
+                    Toggle("Versions (v2.2.0)", isOn: Binding(
+                        get: { state.config.accuracy.expandVersions },
+                        set: { v in state.updateAccuracy { $0.expandVersions = v } }
+                    ))
+                    Toggle("Acronyms (VRAM/MLX)", isOn: Binding(
+                        get: { state.config.accuracy.expandAcronyms },
+                        set: { v in state.updateAccuracy { $0.expandAcronyms = v } }
+                    ))
+                }
+                .font(.caption)
+
+                HStack(spacing: 14) {
+                    Toggle("Split snake_case / camelCase", isOn: Binding(
+                        get: { state.config.accuracy.splitCodeIdentifiers },
+                        set: { v in state.updateAccuracy { $0.splitCodeIdentifiers = v } }
+                    ))
+                    Toggle("Simplify URLs", isOn: Binding(
+                        get: { state.config.accuracy.normalizeURLs },
+                        set: { v in state.updateAccuracy { $0.normalizeURLs = v } }
+                    ))
+                    Spacer()
+                    Button(showNormalizedPreview ? "Hide Preview" : "Preview Spoken Text") {
+                        showNormalizedPreview.toggle()
+                    }
+                    .font(.caption)
+                }
+                .font(.caption)
+
+                HStack(spacing: 8) {
+                    TextField("Term (e.g. CUDA)", text: $lexTerm)
+                        .textFieldStyle(.roundedBorder)
+                    TextField("Spoken (e.g. Coo-da)", text: $lexSpoken)
+                        .textFieldStyle(.roundedBorder)
+                    Button("Add") {
+                        state.setPronunciationOverride(term: lexTerm, spoken: lexSpoken)
+                        lexTerm = ""
+                        lexSpoken = ""
+                    }
+                    .disabled(lexTerm.trimmingCharacters(in: .whitespaces).isEmpty || lexSpoken.trimmingCharacters(in: .whitespaces).isEmpty)
+                }
+
+                let keys = state.config.accuracy.pronunciationOverrides.keys.sorted()
+                if !keys.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(keys, id: \.self) { term in
+                                let spoken = state.config.accuracy.pronunciationOverrides[term] ?? ""
+                                Button {
+                                    state.removePronunciationOverride(term: term)
+                                } label: {
+                                    Text("\(term) → \(spoken) ×")
+                                        .font(.caption2.monospaced())
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 4)
+                                        .background(Color.secondary.opacity(0.14))
+                                        .clipShape(Capsule())
+                                }
+                                .buttonStyle(.plain)
+                                .help("Click to remove override")
+                            }
+                        }
+                    }
+                }
+
+                if showNormalizedPreview {
+                    Text(state.normalizedPreviewText())
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
+                        .padding(8)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color.secondary.opacity(0.08))
+                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                }
             }
             .padding(4)
         }

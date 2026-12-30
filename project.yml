@@ -40,6 +40,7 @@ targets:
     sources:
       - App
       - Shared
+      - path: Extension/SSML.swift
     dependencies:
       - target: KokoroVoiceExtension
         embed: true
@@ -55,8 +56,8 @@ targets:
       path: App/Info.plist
       properties:
         CFBundleDisplayName: Kokoro Voice
-        CFBundleShortVersionString: "2.1.0"
-        CFBundleVersion: "21"
+        CFBundleShortVersionString: "2.2.0"
+        CFBundleVersion: "22"
         LSApplicationCategoryType: public.app-category.utilities
         NSHumanReadableCopyright: ""
     settings:
@@ -90,8 +91,8 @@ targets:
       path: Extension/Info.plist
       properties:
         CFBundleDisplayName: Kokoro Voice Extension
-        CFBundleShortVersionString: "2.1.0"
-        CFBundleVersion: "21"
+        CFBundleShortVersionString: "2.2.0"
+        CFBundleVersion: "22"
         NSExtension:
           NSExtensionPointIdentifier: com.apple.AudioUnit
           NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).AudioUnitFactory
@@ -105,7 +106,7 @@ targets:
                 tags:
                   - Speech Synthesizer
                 type: ausp
-                version: 131328
+                version: 131584
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.vicnaum.kokorovoice.extension
@@ -117,6 +118,7 @@ targets:
     sources:
       - Tools
       - path: Extension/SSML.swift
+      - path: Shared/KokoroConfig.swift
     dependencies:
       - package: MisakiSwift
     settings:

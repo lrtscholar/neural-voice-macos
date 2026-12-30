@@ -1,14 +1,15 @@
 //
 //  KokoroConfig.swift
-//  KokoroVoice v2.0 (Shared between Host App, Menu Bar, & AudioUnit Extension)
+//  KokoroVoice v2.2 (Shared between Host App, Menu Bar, & AudioUnit Extension)
 //
 //  Live IPC configuration stored at:
 //    ~/Library/Application Support/KokoroVoice/config.json
 //
-//  Uses POSIX `getpwuid(getuid())` so both the sandboxed Host App and the
-//  sandboxed AudioUnit Extension resolve the exact same real-home path
-//  (rather than per-target container paths), combined with atomic writes
-//  and modification-time caching on every synthesis request.
+//  Supports:
+//    - 3 global Apple Silicon Latency & Efficiency Profiles
+//    - Independent per-voice settings & 5 curated presets per voice
+//    - Live 28-speaker Custom Voice Blender (Kokoro Custom)
+//    - Accuracy-first text normalization toggles + custom pronunciation lexicon
 //
 
 import Darwin
@@ -47,7 +48,6 @@ public enum LatencyProfile: String, CaseIterable, Identifiable, Codable, Sendabl
         }
     }
 
-    /// Opening sentence clause-split threshold (characters).
     public var firstChunkChars: Int {
         switch self {
         case .ultraLow: return 48
@@ -56,7 +56,6 @@ public enum LatencyProfile: String, CaseIterable, Identifiable, Codable, Sendabl
         }
     }
 
-    /// Minimum character offset before splitting an opening clause.
     public var firstClauseMinIndex: Int {
         switch self {
         case .ultraLow: return 20
@@ -65,7 +64,6 @@ public enum LatencyProfile: String, CaseIterable, Identifiable, Codable, Sendabl
         }
     }
 
-    /// Follow-on packed sentence chunk budget (characters), safely below Kokoro's 510-token cap.
     public var maxChunkChars: Int {
         switch self {
         case .ultraLow: return 160
@@ -74,7 +72,6 @@ public enum LatencyProfile: String, CaseIterable, Identifiable, Codable, Sendabl
         }
     }
 
-    /// Edge silence & seam fade caps (milliseconds).
     public var leadingSilenceMs: Double {
         switch self {
         case .ultraLow: return 10
@@ -115,7 +112,6 @@ public enum LatencyProfile: String, CaseIterable, Identifiable, Codable, Sendabl
         }
     }
 
-    /// MLX Metal buffer cache limit in megabytes for memory-efficiency tuning.
     public var mlxCacheLimitMB: Int {
         switch self {
         case .ultraLow: return 64
@@ -133,12 +129,225 @@ public enum LatencyProfile: String, CaseIterable, Identifiable, Codable, Sendabl
     }
 }
 
+// MARK: - Per-Voice Tuning Settings & 5 Curated Presets (v2.2)
+
+public struct VoiceTuningSettings: Codable, Equatable, Sendable {
+    public var presetID: String
+    public var baseSpeed: Float
+    public var firstChunkChars: Int
+    public var maxChunkChars: Int
+    public var leadingSilenceMs: Double
+    public var sentenceTrailingMs: Double
+    public var paragraphTrailingMs: Double
+    public var seamFadeMs: Double
+    public var softClipKnee: Float
+    public var mlxCacheLimitMB: Int
+
+    public init(
+        presetID: String = "natural-daily",
+        baseSpeed: Float = 0.98,
+        firstChunkChars: Int = 90,
+        maxChunkChars: Int = 280,
+        leadingSilenceMs: Double = 20,
+        sentenceTrailingMs: Double = 240,
+        paragraphTrailingMs: Double = 420,
+        seamFadeMs: Double = 8,
+        softClipKnee: Float = 0.95,
+        mlxCacheLimitMB: Int = 256
+    ) {
+        self.presetID = presetID
+        self.baseSpeed = baseSpeed
+        self.firstChunkChars = firstChunkChars
+        self.maxChunkChars = maxChunkChars
+        self.leadingSilenceMs = leadingSilenceMs
+        self.sentenceTrailingMs = sentenceTrailingMs
+        self.paragraphTrailingMs = paragraphTrailingMs
+        self.seamFadeMs = seamFadeMs
+        self.softClipKnee = softClipKnee
+        self.mlxCacheLimitMB = mlxCacheLimitMB
+    }
+
+    public var firstClauseMinIndex: Int {
+        max(16, min(60, firstChunkChars / 2))
+    }
+
+    public var clauseTrailingMs: Double {
+        max(40, min(sentenceTrailingMs, sentenceTrailingMs * 0.48))
+    }
+
+    public var clampedSpeed: Float { min(max(baseSpeed, 0.70), 1.35) }
+    public var clampedKnee: Float { min(max(softClipKnee, 0.70), 0.99) }
+    public var clampedCacheMB: Int { min(max(mlxCacheLimitMB, 32), 1024) }
+
+    public static func fromProfile(_ profile: LatencyProfile, baseSpeed: Float = 0.98) -> VoiceTuningSettings {
+        VoiceTuningSettings(
+            presetID: profile.rawValue,
+            baseSpeed: baseSpeed,
+            firstChunkChars: profile.firstChunkChars,
+            maxChunkChars: profile.maxChunkChars,
+            leadingSilenceMs: profile.leadingSilenceMs,
+            sentenceTrailingMs: profile.sentenceTrailingMs,
+            paragraphTrailingMs: profile.paragraphTrailingMs,
+            seamFadeMs: profile.seamFadeMs,
+            softClipKnee: 0.95,
+            mlxCacheLimitMB: profile.mlxCacheLimitMB
+        )
+    }
+}
+
+public struct VoicePresetDefinition: Identifiable, Sendable {
+    public let id: String
+    public let name: String
+    public let summary: String
+    public let settings: VoiceTuningSettings
+
+    public static let all: [VoicePresetDefinition] = [
+        VoicePresetDefinition(
+            id: "instant-voiceover",
+            name: "Instant VoiceOver",
+            summary: "Lowest TTFA for screen readers & quick alerts.",
+            settings: VoiceTuningSettings(
+                presetID: "instant-voiceover",
+                baseSpeed: 1.08,
+                firstChunkChars: 48,
+                maxChunkChars: 160,
+                leadingSilenceMs: 10,
+                sentenceTrailingMs: 150,
+                paragraphTrailingMs: 280,
+                seamFadeMs: 6,
+                softClipKnee: 0.95,
+                mlxCacheLimitMB: 64
+            )
+        ),
+        VoicePresetDefinition(
+            id: "natural-daily",
+            name: "Natural Daily",
+            summary: "Balanced responsiveness & warm phrasing.",
+            settings: VoiceTuningSettings(
+                presetID: "natural-daily",
+                baseSpeed: 0.98,
+                firstChunkChars: 90,
+                maxChunkChars: 280,
+                leadingSilenceMs: 20,
+                sentenceTrailingMs: 240,
+                paragraphTrailingMs: 420,
+                seamFadeMs: 8,
+                softClipKnee: 0.95,
+                mlxCacheLimitMB: 256
+            )
+        ),
+        VoicePresetDefinition(
+            id: "studio-narration",
+            name: "Studio Narration",
+            summary: "Rich multi-sentence intonation & clean dynamics.",
+            settings: VoiceTuningSettings(
+                presetID: "studio-narration",
+                baseSpeed: 0.95,
+                firstChunkChars: 140,
+                maxChunkChars: 360,
+                leadingSilenceMs: 25,
+                sentenceTrailingMs: 280,
+                paragraphTrailingMs: 480,
+                seamFadeMs: 10,
+                softClipKnee: 0.96,
+                mlxCacheLimitMB: 512
+            )
+        ),
+        VoicePresetDefinition(
+            id: "technical-docs",
+            name: "Technical Docs",
+            summary: "Measured clarity for code, numbers, and acronyms.",
+            settings: VoiceTuningSettings(
+                presetID: "technical-docs",
+                baseSpeed: 0.94,
+                firstChunkChars: 110,
+                maxChunkChars: 300,
+                leadingSilenceMs: 20,
+                sentenceTrailingMs: 260,
+                paragraphTrailingMs: 450,
+                seamFadeMs: 8,
+                softClipKnee: 0.95,
+                mlxCacheLimitMB: 256
+            )
+        ),
+        VoicePresetDefinition(
+            id: "audiobook-warm",
+            name: "Audiobook Warm",
+            summary: "Unhurried breathing pauses & maximum context window.",
+            settings: VoiceTuningSettings(
+                presetID: "audiobook-warm",
+                baseSpeed: 0.92,
+                firstChunkChars: 180,
+                maxChunkChars: 420,
+                leadingSilenceMs: 35,
+                sentenceTrailingMs: 340,
+                paragraphTrailingMs: 560,
+                seamFadeMs: 12,
+                softClipKnee: 0.96,
+                mlxCacheLimitMB: 512
+            )
+        ),
+    ]
+
+    public static func find(_ id: String) -> VoicePresetDefinition? {
+        all.first { $0.id == id }
+    }
+}
+
+// MARK: - Accuracy & Pronunciation Lexicon Settings (v2.2)
+
+public struct AccuracySettings: Codable, Equatable, Sendable {
+    public var expandUnits: Bool
+    public var expandCurrency: Bool
+    public var expandVersions: Bool
+    public var expandAcronyms: Bool
+    public var splitCodeIdentifiers: Bool
+    public var normalizeURLs: Bool
+    public var pronunciationOverrides: [String: String]
+
+    public static let defaultLexicon: [String: String] = [
+        "Kokoro": "Koh-koh-roh",
+        "MLX": "M L X",
+        "ONNX": "on-icks",
+        "macOS": "Mac O S",
+        "iPadOS": "iPad O S",
+    ]
+
+    public static let `default` = AccuracySettings(
+        expandUnits: true,
+        expandCurrency: true,
+        expandVersions: true,
+        expandAcronyms: true,
+        splitCodeIdentifiers: false,
+        normalizeURLs: true,
+        pronunciationOverrides: defaultLexicon
+    )
+
+    public init(
+        expandUnits: Bool = true,
+        expandCurrency: Bool = true,
+        expandVersions: Bool = true,
+        expandAcronyms: Bool = true,
+        splitCodeIdentifiers: Bool = false,
+        normalizeURLs: Bool = true,
+        pronunciationOverrides: [String: String] = defaultLexicon
+    ) {
+        self.expandUnits = expandUnits
+        self.expandCurrency = expandCurrency
+        self.expandVersions = expandVersions
+        self.expandAcronyms = expandAcronyms
+        self.splitCodeIdentifiers = splitCodeIdentifiers
+        self.normalizeURLs = normalizeURLs
+        self.pronunciationOverrides = pronunciationOverrides
+    }
+}
+
 // MARK: - All 28 Kokoro Speakers in voices.npz
 
 public struct KokoroSpeaker: Identifiable, Hashable, Sendable {
-    public let id: String        // e.g. "af_heart"
-    public let name: String      // e.g. "Heart (US Female)"
-    public let accent: String    // "en-US" or "en-GB"
+    public let id: String
+    public let name: String
+    public let accent: String
     public let isFemale: Bool
 
     public var npzKey: String { "\(id).npy" }
@@ -186,16 +395,10 @@ public struct KokoroSpeaker: Identifiable, Hashable, Sendable {
 // MARK: - Live Custom Voice Configuration (Kokoro Custom)
 
 public struct CustomVoiceConfig: Codable, Equatable, Sendable {
-    /// Primary speaker ID (without ".npy"), e.g. "af_heart".
     public var primarySpeaker: String
-    /// Secondary speaker ID (without ".npy"), e.g. "af_sky".
     public var secondarySpeaker: String
-    /// Blend ratio for the secondary speaker in [0.0, 1.0].
-    /// Primary weight = (1.0 - secondaryRatio), Secondary weight = secondaryRatio.
     public var secondaryRatio: Float
-    /// Base speaking speed multiplier in [0.75, 1.35].
     public var baseSpeed: Float
-    /// Accent / G2P phonemizer language: "en-US" or "en-GB".
     public var language: String
 
     public static let `default` = CustomVoiceConfig(
@@ -206,19 +409,10 @@ public struct CustomVoiceConfig: Codable, Equatable, Sendable {
         language: "en-US"
     )
 
-    public var clampedRatio: Float {
-        min(max(secondaryRatio, 0.0), 1.0)
-    }
+    public var clampedRatio: Float { min(max(secondaryRatio, 0.0), 1.0) }
+    public var clampedSpeed: Float { min(max(baseSpeed, 0.75), 1.35) }
+    public var isBritish: Bool { language.lowercased().hasPrefix("en-gb") }
 
-    public var clampedSpeed: Float {
-        min(max(baseSpeed, 0.75), 1.35)
-    }
-
-    public var isBritish: Bool {
-        language.lowercased().hasPrefix("en-gb")
-    }
-
-    /// Weighted (npzKey, weight) components for embedding interpolation.
     public var components: [(npzKey: String, weight: Float)] {
         let sec = clampedRatio
         let pri = 1.0 - sec
@@ -233,7 +427,6 @@ public struct CustomVoiceConfig: Codable, Equatable, Sendable {
         return [(priKey, pri), (secKey, sec)]
     }
 
-    /// Deterministic cache key for blended MLXArray embeddings.
     public var cacheKey: String {
         let pct = Int((clampedRatio * 100.0).rounded())
         return "custom:\(primarySpeaker)+\(secondarySpeaker):\(pct):\(language)"
@@ -249,31 +442,67 @@ public struct CustomVoiceConfig: Codable, Equatable, Sendable {
     }
 }
 
-// MARK: - Persisted Shared Config (config.json)
+// MARK: - Persisted Shared Config (config.json, backward-compatible with v2.0/v2.1)
 
 public struct KokoroConfig: Codable, Equatable, Sendable {
     public var version: Int
     public var latencyProfile: LatencyProfile
     public var customVoice: CustomVoiceConfig
     public var selectedVoiceSuffix: String
+    public var voiceSettings: [String: VoiceTuningSettings]
+    public var accuracy: AccuracySettings
 
     public static let `default` = KokoroConfig(
-        version: 2,
+        version: 3,
         latencyProfile: .balanced,
         customVoice: .default,
-        selectedVoiceSuffix: "heart_natural"
+        selectedVoiceSuffix: "heart_natural",
+        voiceSettings: [:],
+        accuracy: .default
     )
 
     public init(
-        version: Int = 2,
+        version: Int = 3,
         latencyProfile: LatencyProfile = .balanced,
         customVoice: CustomVoiceConfig = .default,
-        selectedVoiceSuffix: String = "heart_natural"
+        selectedVoiceSuffix: String = "heart_natural",
+        voiceSettings: [String: VoiceTuningSettings] = [:],
+        accuracy: AccuracySettings = .default
     ) {
         self.version = version
         self.latencyProfile = latencyProfile
         self.customVoice = customVoice
         self.selectedVoiceSuffix = selectedVoiceSuffix
+        self.voiceSettings = voiceSettings
+        self.accuracy = accuracy
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case version
+        case latencyProfile
+        case customVoice
+        case selectedVoiceSuffix
+        case voiceSettings
+        case accuracy
+    }
+
+    /// Custom decoder keeps v2.0/v2.1 `config.json` files 100% compatible.
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        version = try c.decodeIfPresent(Int.self, forKey: .version) ?? 2
+        latencyProfile = try c.decodeIfPresent(LatencyProfile.self, forKey: .latencyProfile) ?? .balanced
+        customVoice = try c.decodeIfPresent(CustomVoiceConfig.self, forKey: .customVoice) ?? .default
+        selectedVoiceSuffix = try c.decodeIfPresent(String.self, forKey: .selectedVoiceSuffix) ?? "heart_natural"
+        voiceSettings = try c.decodeIfPresent([String: VoiceTuningSettings].self, forKey: .voiceSettings) ?? [:]
+        accuracy = try c.decodeIfPresent(AccuracySettings.self, forKey: .accuracy) ?? .default
+    }
+
+    /// Returns per-voice tuned settings if customized, else inherits the active global latencyProfile.
+    public func effectiveTuning(forVoiceSuffix suffix: String, fallbackBaseSpeed: Float) -> VoiceTuningSettings {
+        if let override = voiceSettings[suffix] {
+            return override
+        }
+        return VoiceTuningSettings.fromProfile(latencyProfile, baseSpeed: fallbackBaseSpeed)
     }
 }
 
@@ -287,7 +516,6 @@ public final class KokoroConfigStore {
     private var lastModDate: Date?
     private var lastFileSize: UInt64?
 
-    /// Real user home directory (works identically in sandboxed Host App and Extension).
     public static func realUserHomeURL() -> URL {
         if let pw = getpwuid(getuid()), let dir = pw.pointee.pw_dir {
             return URL(fileURLWithPath: String(cString: dir), isDirectory: true)
@@ -310,7 +538,6 @@ public final class KokoroConfigStore {
         _ = reloadIfChanged()
     }
 
-    /// Returns the latest config, re-reading `config.json` only when its `mtime` or size changed.
     @discardableResult
     public func reloadIfChanged() -> KokoroConfig {
         lock.lock()
@@ -343,7 +570,6 @@ public final class KokoroConfigStore {
         reloadIfChanged()
     }
 
-    /// Atomically persists `config` to `~/Library/Application Support/KokoroVoice/config.json`.
     @discardableResult
     public func save(_ config: KokoroConfig) -> Bool {
         lock.lock()

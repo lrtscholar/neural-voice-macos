@@ -158,24 +158,24 @@ public class KokoroAudioUnit: AVSpeechSynthesisProviderAudioUnit {
         return engine != nil && !voiceEmbeddings.isEmpty
     }
 
-    private func applyMLXCachePolicy(for profile: LatencyProfile) {
-        let targetMB = profile.mlxCacheLimitMB
+    private func applyMLXCachePolicy(targetMB rawTargetMB: Int, label: String) {
+        let targetMB = min(max(rawTargetMB, 32), 1024)
         guard targetMB != lastAppliedCacheLimitMB else { return }
         let limitBytes = targetMB * 1024 * 1024
         MLX.GPU.set(cacheLimit: limitBytes)
-        // Only flush Metal cache when lowering the limit on a profile switch;
+        // Only flush Metal cache when lowering the limit on a profile/voice switch;
         // never thrash the allocator between normal utterances.
         if lastAppliedCacheLimitMB != -1 && targetMB < lastAppliedCacheLimitMB {
             MLX.GPU.clearCache()
         }
         lastAppliedCacheLimitMB = targetMB
-        Self.logger.notice("KokoroVoice: applied MLX.GPU cacheLimit=\(targetMB, privacy: .public)MB for profile=\(profile.rawValue, privacy: .public)")
+        Self.logger.notice("KokoroVoice: applied MLX.GPU cacheLimit=\(targetMB, privacy: .public)MB for \(label, privacy: .public)")
     }
 
     private func warmUpEngine() {
         let t0 = CFAbsoluteTimeGetCurrent()
         let config = KokoroConfigStore.shared.reloadIfChanged()
-        applyMLXCachePolicy(for: config.latencyProfile)
+        applyMLXCachePolicy(targetMB: config.latencyProfile.mlxCacheLimitMB, label: "profile=\(config.latencyProfile.rawValue)")
         guard ensureEngineLoaded(), let engine else { return }
         let defaultDef = KokoroVoiceManifest.voices[0]
         guard let embedding = resolvedEmbedding(cacheKey: defaultDef.identifier, components: defaultDef.components) else { return }
@@ -214,7 +214,8 @@ public class KokoroAudioUnit: AVSpeechSynthesisProviderAudioUnit {
     // MARK: - Synthesis (streaming, dual-budget chunked, live config.json IPC)
 
     public override func synthesizeSpeechRequest(_ speechRequest: AVSpeechSynthesisProviderRequest) {
-        let text = SSML.plainText(from: speechRequest.ssmlRepresentation)
+        let configSnapshot = KokoroConfigStore.shared.reloadIfChanged()
+        let text = SSML.plainText(from: speechRequest.ssmlRepresentation, accuracy: configSnapshot.accuracy)
         let requestedSpeed = SSML.speedMultiplier(from: speechRequest.ssmlRepresentation)
         let voiceIdentifier = speechRequest.voice.identifier
 
@@ -246,13 +247,15 @@ public class KokoroAudioUnit: AVSpeechSynthesisProviderAudioUnit {
 
         // Live IPC: mtime-checked reload of ~/Library/Application Support/KokoroVoice/config.json
         let config = KokoroConfigStore.shared.reloadIfChanged()
-        let profile = config.latencyProfile
-        applyMLXCachePolicy(for: profile)
-
-        guard ensureEngineLoaded(), let engine else { finishSynthesis(generation: gen); return }
-
         let definition = KokoroVoiceManifest.definition(forIdentifier: voiceIdentifier)
             ?? KokoroVoiceManifest.voices[0]
+        let voiceSuffix = definition.identifier.split(separator: ".").last.map(String.init) ?? "heart_natural"
+        let hasPerVoiceOverride = config.voiceSettings[voiceSuffix] != nil
+        let defaultBaseSpeed = definition.isCustomSlot ? config.customVoice.clampedSpeed : definition.baseSpeed
+        let tuning = config.effectiveTuning(forVoiceSuffix: voiceSuffix, fallbackBaseSpeed: defaultBaseSpeed)
+        applyMLXCachePolicy(targetMB: tuning.clampedCacheMB, label: hasPerVoiceOverride ? "voice=\(voiceSuffix)/\(tuning.presetID)" : "profile=\(config.latencyProfile.rawValue)")
+
+        guard ensureEngineLoaded(), let engine else { finishSynthesis(generation: gen); return }
 
         let embedding: MLXArray?
         let language: KokoroSwift.Language
@@ -264,12 +267,12 @@ public class KokoroAudioUnit: AVSpeechSynthesisProviderAudioUnit {
             embedding = resolvedEmbedding(cacheKey: custom.cacheKey, components: custom.components)
                 ?? resolvedEmbedding(cacheKey: definition.identifier, components: definition.components)
             language = custom.isBritish ? .enGB : .enUS
-            voiceBaseSpeed = custom.clampedSpeed
+            voiceBaseSpeed = hasPerVoiceOverride ? tuning.clampedSpeed : custom.clampedSpeed
             voiceDescriptor = "custom(\(custom.primarySpeaker)+\(custom.secondarySpeaker)@\(Int((custom.clampedRatio * 100).rounded()))%)"
         } else {
             embedding = resolvedEmbedding(cacheKey: definition.identifier, components: definition.components)
             language = definition.isBritish ? .enGB : .enUS
-            voiceBaseSpeed = definition.baseSpeed
+            voiceBaseSpeed = hasPerVoiceOverride ? tuning.clampedSpeed : definition.baseSpeed
             voiceDescriptor = definition.identifier
         }
 
@@ -283,14 +286,14 @@ public class KokoroAudioUnit: AVSpeechSynthesisProviderAudioUnit {
 
         let ssml = request.ssmlRepresentation
         var ssmlCursor = ssml.startIndex
-        let chunkList = Self.chunks(for: text, profile: profile)
+        let chunkList = Self.chunks(for: text, tuning: tuning)
         var ttfaMs: Double?
 
         for chunk in chunkList {
             guard isCurrent(gen) else { return }
             synthesizeChunk(
                 chunk,
-                profile: profile,
+                tuning: tuning,
                 engine: engine,
                 embedding: resolvedEmb,
                 language: language,
@@ -311,13 +314,13 @@ public class KokoroAudioUnit: AVSpeechSynthesisProviderAudioUnit {
         let rtf = wallSec / max(audioSec, 0.001)
         let ttfaStr = ttfaMs.map { String(format: "%.0f", $0) } ?? "n/a"
         Self.logger.notice(
-            "KokoroVoice: gen=\(gen, privacy: .public) profile=\(profile.rawValue, privacy: .public) cacheMB=\(profile.mlxCacheLimitMB, privacy: .public) voice=\(voiceDescriptor, privacy: .public) chunks=\(chunkList.count, privacy: .public) speed=\(String(format: "%.2f", effectiveSpeed), privacy: .public) TTFA=\(ttfaStr, privacy: .public)ms audio=\(String(format: "%.2f", audioSec), privacy: .public)s synth=\(String(format: "%.2f", wallSec), privacy: .public)s RTF=\(String(format: "%.3f", rtf), privacy: .public)"
+            "KokoroVoice: gen=\(gen, privacy: .public) profile=\(config.latencyProfile.rawValue, privacy: .public) preset=\(tuning.presetID, privacy: .public) cacheMB=\(tuning.clampedCacheMB, privacy: .public) voice=\(voiceDescriptor, privacy: .public) chunks=\(chunkList.count, privacy: .public) speed=\(String(format: "%.2f", effectiveSpeed), privacy: .public) TTFA=\(ttfaStr, privacy: .public)ms audio=\(String(format: "%.2f", audioSec), privacy: .public)s synth=\(String(format: "%.2f", wallSec), privacy: .public)s RTF=\(String(format: "%.3f", rtf), privacy: .public)"
         )
         finishSynthesis(generation: gen)
     }
 
     @discardableResult
-    private func synthesizeChunk(_ chunk: SpeechChunk, profile: LatencyProfile,
+    private func synthesizeChunk(_ chunk: SpeechChunk, tuning: VoiceTuningSettings,
                                  engine: KokoroTTS, embedding: MLXArray,
                                  language: KokoroSwift.Language, speed: Float,
                                  request: AVSpeechSynthesisProviderRequest, ssml: String,
@@ -337,9 +340,10 @@ public class KokoroAudioUnit: AVSpeechSynthesisProviderAudioUnit {
             let baseFrame = producerWritten
             let (written, leadingRemoved) = appendTrimmedAndPolished(
                 rawAudio,
-                leadingCap: Self.samples(forMilliseconds: profile.leadingSilenceMs),
+                leadingCap: Self.samples(forMilliseconds: tuning.leadingSilenceMs),
                 trailingCap: chunk.trailingCapSamples,
-                fadeSamples: Self.samples(forMilliseconds: profile.seamFadeMs),
+                fadeSamples: Self.samples(forMilliseconds: tuning.seamFadeMs),
+                softClipKnee: tuning.clampedKnee,
                 generation: gen
             )
             if ttfaMs == nil && written > 0 {
@@ -358,7 +362,7 @@ public class KokoroAudioUnit: AVSpeechSynthesisProviderAudioUnit {
             return written
         } catch KokoroTTS.KokoroTTSError.tooManyTokens where depth < 6 {
             let pieces = Self.splitTooLong(chunk.text)
-            let clauseCap = Self.samples(forMilliseconds: profile.clauseTrailingMs)
+            let clauseCap = Self.samples(forMilliseconds: tuning.clauseTrailingMs)
             var produced = 0
             for (idx, piece) in pieces.enumerated() {
                 guard isCurrent(gen) else { return produced }
@@ -366,7 +370,7 @@ public class KokoroAudioUnit: AVSpeechSynthesisProviderAudioUnit {
                 let subChunk = SpeechChunk(text: piece, trailingCapSamples: trailing)
                 produced += synthesizeChunk(
                     subChunk,
-                    profile: profile,
+                    tuning: tuning,
                     engine: engine,
                     embedding: embedding,
                     language: language,
@@ -448,7 +452,8 @@ public class KokoroAudioUnit: AVSpeechSynthesisProviderAudioUnit {
     /// Scans edge silence bounds, applies cached raised-cosine seam fades and fast `tanhf`
     /// soft-clipping in a single zero-copy pass directly into `audioBuffer + producerWritten`.
     private func appendTrimmedAndPolished(_ rawAudio: [Float], leadingCap: Int, trailingCap: Int,
-                                          fadeSamples: Int, generation gen: Int) -> (written: Int, leadingRemoved: Int) {
+                                          fadeSamples: Int, softClipKnee: Float,
+                                          generation gen: Int) -> (written: Int, leadingRemoved: Int) {
         let n = rawAudio.count
         guard n > 0, isCurrent(gen) else { return (0, 0) }
 
@@ -478,9 +483,9 @@ public class KokoroAudioUnit: AVSpeechSynthesisProviderAudioUnit {
         let applyEndFade = (end < n - 1 && fade > 1)
         let ramp: [Float] = (applyStartFade || applyEndFade) ? raisedCosineRamp(length: fade) : []
 
-        let knee: Float = 0.95
-        let headroom: Float = 0.05
-        let invHeadroom: Float = 20.0
+        let knee: Float = softClipKnee
+        let headroom: Float = max(0.01, 1.0 - knee)
+        let invHeadroom: Float = 1.0 / headroom
         let dst = audioBuffer + producerWritten
 
         rawAudio.withUnsafeBufferPointer { src in
@@ -522,15 +527,15 @@ public class KokoroAudioUnit: AVSpeechSynthesisProviderAudioUnit {
 
     // MARK: - Dual-budget text chunking (prosody-safe opening split)
 
-    private static func chunks(for text: String, profile: LatencyProfile) -> [SpeechChunk] {
+    private static func chunks(for text: String, tuning: VoiceTuningSettings) -> [SpeechChunk] {
         let paragraphs = text.components(separatedBy: "\n\n")
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
         guard !paragraphs.isEmpty else { return [] }
 
-        let clauseCap = samples(forMilliseconds: profile.clauseTrailingMs)
-        let sentenceCap = samples(forMilliseconds: profile.sentenceTrailingMs)
-        let paragraphCap = samples(forMilliseconds: profile.paragraphTrailingMs)
+        let clauseCap = samples(forMilliseconds: tuning.clauseTrailingMs)
+        let sentenceCap = samples(forMilliseconds: tuning.sentenceTrailingMs)
+        let paragraphCap = samples(forMilliseconds: tuning.paragraphTrailingMs)
 
         var result: [SpeechChunk] = []
 
@@ -551,7 +556,7 @@ public class KokoroAudioUnit: AVSpeechSynthesisProviderAudioUnit {
             for (sIndex, sentence) in sentences.enumerated() {
                 if pIndex == 0 && sIndex == 0 {
                     // Opening sentence: split at early clause/phrase boundary if long for snappy TTFA.
-                    if let (head, tail) = splitOpeningClauseIfNeeded(sentence, profile: profile) {
+                    if let (head, tail) = splitOpeningClauseIfNeeded(sentence, tuning: tuning) {
                         paraChunks.append(SpeechChunk(text: head, trailingCapSamples: clauseCap))
                         buffer = tail
                     } else {
@@ -559,7 +564,7 @@ public class KokoroAudioUnit: AVSpeechSynthesisProviderAudioUnit {
                     }
                 } else if buffer.isEmpty {
                     buffer = sentence
-                } else if buffer.count + 1 + sentence.count <= profile.maxChunkChars {
+                } else if buffer.count + 1 + sentence.count <= tuning.maxChunkChars {
                     buffer += " " + sentence
                 } else {
                     flush(trailing: sentenceCap)
@@ -577,15 +582,16 @@ public class KokoroAudioUnit: AVSpeechSynthesisProviderAudioUnit {
         return result
     }
 
-    private static func splitOpeningClauseIfNeeded(_ sentence: String, profile: LatencyProfile) -> (String, String)? {
-        guard sentence.count > profile.firstChunkChars else { return nil }
+    private static func splitOpeningClauseIfNeeded(_ sentence: String, tuning: VoiceTuningSettings) -> (String, String)? {
+        guard sentence.count > tuning.firstChunkChars else { return nil }
         let chars = Array(sentence)
         let clauseBreaks: Set<Character> = [",", ";", ":", "—", "–"]
-        let upper = min(profile.firstChunkChars, chars.count - 1)
-        guard profile.firstClauseMinIndex < upper else { return nil }
+        let upper = min(tuning.firstChunkChars, chars.count - 1)
+        let lower = tuning.firstClauseMinIndex
+        guard lower < upper else { return nil }
 
         // 1. Prefer explicit clause punctuation within the opening window.
-        for idx in profile.firstClauseMinIndex...upper {
+        for idx in lower...upper {
             if clauseBreaks.contains(chars[idx]) {
                 let head = String(chars[0...idx]).trimmingCharacters(in: .whitespacesAndNewlines)
                 let tail = String(chars[(idx + 1)...]).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -596,7 +602,7 @@ public class KokoroAudioUnit: AVSpeechSynthesisProviderAudioUnit {
         }
 
         // 2. Prosody-safe natural breath/conjunction word boundary (split BEFORE the word).
-        for idx in stride(from: upper, through: profile.firstClauseMinIndex, by: -1) {
+        for idx in stride(from: upper, through: lower, by: -1) {
             if chars[idx] == " " {
                 var wEnd = idx + 1
                 while wEnd < chars.count && chars[wEnd].isLetter { wEnd += 1 }
@@ -613,9 +619,9 @@ public class KokoroAudioUnit: AVSpeechSynthesisProviderAudioUnit {
             }
         }
 
-        // 3. Space fallback for ultra-low mode or very long comma-less sentences (>120 chars in balanced).
-        if profile == .ultraLow || (profile == .balanced && sentence.count > 120) {
-            for idx in stride(from: upper, through: profile.firstClauseMinIndex, by: -1) {
+        // 3. Space fallback for compact opening budgets or very long comma-less sentences.
+        if tuning.firstChunkChars <= 60 || (tuning.firstChunkChars <= 100 && sentence.count > 120) {
+            for idx in stride(from: upper, through: lower, by: -1) {
                 if chars[idx] == " " {
                     let head = String(chars[0..<idx]).trimmingCharacters(in: .whitespacesAndNewlines)
                     let tail = String(chars[(idx + 1)...]).trimmingCharacters(in: .whitespacesAndNewlines)

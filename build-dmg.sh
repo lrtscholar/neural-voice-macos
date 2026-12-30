@@ -28,7 +28,7 @@ ln -s /Applications "${STAGE_DIR}/Applications"
 
 echo "==> Creating compressed UDZO disk image at ${DMG_PATH}..."
 hdiutil create \
-  -volname "KokoroVoice v2.1" \
+  -volname "KokoroVoice v2.2" \
   -srcfolder "$STAGE_DIR" \
   -ov \
   -format UDZO \
