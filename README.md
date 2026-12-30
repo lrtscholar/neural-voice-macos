@@ -39,6 +39,15 @@ Live end-to-end `AVSpeechSynthesizer.write` warm benchmarks on Apple M5 Max (`Ko
 | Multi-paragraph (~25 s audio) | Balanced | 190.7 ms | **147.6 ms** | **1.29×** | 0.036 (28× RT) |
 | Multi-paragraph (~25 s audio) | Studio | 405.7 ms | **205.1 ms** | **1.98×** | **0.027 (37× RT)** |
 
+## Apple M5 Max Fleet & Topology Note (December 2026)
+
+- **Why Kokoro-82M (Apache-2.0) Native MLX Wins for macOS System Voice**: Unlike multi-billion-parameter Audio-LLMs that incur heavy prefill latency and multi-GB KV caches, Kokoro-82M is an 82M non-LLM architecture with permissive **Apache-2.0** weights and a ~420 MB footprint. Running natively on Metal/MLX inside a strictly offline sandboxed `AVSpeechSynthesisProviderAudioUnit`, it sustains **42–94 ms warm TTFA** (23–37× real-time) — ideal for VoiceOver, Spoken Content, and instant UI interrupts without competing with foreground workloads.
+- **M5 Max Unified Memory Guidance (36 / 48 / 64 / 128 GB — plan around ~70–75% usable app RAM)**:
+  - **36 GB** (32-core GPU, 460 GB/s) & **48 GB** (40-core GPU, 614 GB/s): Effortless daily `KokoroVoice` plus single-model studio hosting of `Qwen3-TTS-1.7B` (~14 GB BF16, Apache-2.0) or `Ming-3.0-tts-tiny` (~19.5 GB BF16, MIT).
+  - **64 GB** (40-core GPU, 614 GB/s): Comfortable headroom for concurrent `KokoroVoice` + frontier TTS/ASR hosting (`Qwen3-TTS-1.7B`, `Ming-3.0-tts-tiny`, `Cohere Transcribe 2.0`, 4-bit `VibeVoice-ASR`); 4-bit `ZONOS3-Small` (~45–49 GB) is tight.
+  - **128 GB** (40-core GPU, 614 GB/s): The only single-node personal machine able to comfortably host 4-bit **`ZONOS3-Small`** (~45–49 GB, Apache-2.0; full BF16 ~152 GB still exceeds 128 GB) and BF16 24B–31B Audio/Omni-LLMs locally.
+- **Pairing for Pattern A (LAN Hub + Mobile Thin Clients)**: Keep `KokoroVoice.app` strictly offline with zero network entitlements for local macOS speech, and run a separate [`mlx-audio`](https://github.com/Blaizzy/mlx-audio) OpenAI-compatible server (or Swift integration via canonical [`Neywa-Labs/mlx-audio-swift`](https://github.com/Neywa-Labs/mlx-audio-swift) / the companion [`neural-system-voice`](https://github.com/lrtscholar/neural-system-voice) hub) on the M5 Max to serve frontier Audio-LLMs (`Qwen3-TTS-1.7B`, `Ming-3.0-tts-tiny`, 4-bit `ZONOS3-Small`) over private LAN. Mobile thin clients (iPad Pro M5, Galaxy S25 Ultra, and Jetsam-constrained 4 GB iPhone 12) can offload studio synthesis to the M5 Max on Wi-Fi while using lightweight Apache-2.0 on-device fallbacks like **`Gradium Phonon 31M`** (~85–140 MB peak RAM) or `Kokoro-82M INT8` when away from the LAN.
+
 ## Requirements
 
 - Apple Silicon Mac (`arm64`)
