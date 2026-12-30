@@ -39,7 +39,7 @@ struct ContentView: View {
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
                     Text("Kokoro Voice")
                         .font(.largeTitle.bold())
-                    Text("v2.0 · Native Mac")
+                    Text("v2.1 · Native Mac")
                         .font(.callout)
                         .foregroundStyle(.secondary)
                 }

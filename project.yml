@@ -10,8 +10,10 @@ options:
 # mlx-swift >0.29.x drifts from the API KokoroSwift was built against.
 packages:
   KokoroSwift:
-    url: https://github.com/vicnaum/kokoro-ios.git
-    revision: bb6cefb67bc4bb0dd6bb4da38ce835dace4b1dab
+    # Local optimized KokoroSwift package (MIT, based on mlalma/kokoro-ios & vicnaum/kokoro-ios):
+    # eliminates per-phoneme/per-frame GPU syncs, uses gather alignment, pre-fused ConvWeighted,
+    # pre-transposed BiLSTMs, cached STFT windows, and dual US/UK Misaki G2P caching.
+    path: Packages/KokoroSwift
   MLXUtilsLibrary:
     url: https://github.com/mlalma/MLXUtilsLibrary.git
     exactVersion: "0.0.6"
@@ -53,8 +55,8 @@ targets:
       path: App/Info.plist
       properties:
         CFBundleDisplayName: Kokoro Voice
-        CFBundleShortVersionString: "2.0.0"
-        CFBundleVersion: "20"
+        CFBundleShortVersionString: "2.1.0"
+        CFBundleVersion: "21"
         LSApplicationCategoryType: public.app-category.utilities
         NSHumanReadableCopyright: ""
     settings:
@@ -88,8 +90,8 @@ targets:
       path: Extension/Info.plist
       properties:
         CFBundleDisplayName: Kokoro Voice Extension
-        CFBundleShortVersionString: "2.0.0"
-        CFBundleVersion: "20"
+        CFBundleShortVersionString: "2.1.0"
+        CFBundleVersion: "21"
         NSExtension:
           NSExtensionPointIdentifier: com.apple.AudioUnit
           NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).AudioUnitFactory
@@ -103,7 +105,7 @@ targets:
                 tags:
                   - Speech Synthesizer
                 type: ausp
-                version: 131072
+                version: 131328
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.vicnaum.kokorovoice.extension

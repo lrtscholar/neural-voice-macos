@@ -137,7 +137,7 @@ enum KokoroVoiceManifest {
                 primaryLanguages: [def.language],
                 supportedLanguages: [def.language]
             )
-            voice.version = "2.0"
+            voice.version = "2.1"
             voice.gender = def.gender
             return voice
         }

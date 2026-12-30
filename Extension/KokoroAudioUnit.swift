@@ -1,15 +1,16 @@
 //
 //  KokoroAudioUnit.swift
-//  KokoroVoiceExtension v2.0 (Native Mac Edition)
+//  KokoroVoiceExtension v2.1 (Native Mac Edition)
 //
 //  AVSpeechSynthesisProviderAudioUnit subclass engineered purely for Apple Silicon:
+//   - Local optimized KokoroSwift (zero per-phoneme/per-frame GPU syncs, gather alignment,
+//     pre-fused ConvWeighted layers, pre-transposed BiLSTMs, cached STFT windows & G2P)
 //   - Lock-free, real-time-safe audio playback buffer (no mutex/alloc/ARC on hot path)
-//   - Background pre-warming on init so FP32 weights, Misaki G2P, and Metal shaders are hot
+//   - Zero-copy in-place Audio DSP (edge trim + cached raised-cosine seam fades + fast tanhf
+//     soft-clipping written directly into the playback ring/buffer)
 //   - Live sandboxed IPC via ~/Library/Application Support/KokoroVoice/config.json
-//     (mtime-checked reload on every utterance; instant latency profile + MLX.GPU cache limit
-//      + live 28-speaker `Kokoro Custom` voice blend updates without restarting the extension)
-//   - Dual-budget streaming chunking, raised-cosine seam fades, natural paragraph pauses,
-//     and smooth tanh soft-clipping
+//   - Prosody-safe dual-budget chunking (clause punctuation -> natural phrase conjunctions ->
+//     word boundary fallback for long comma-less sentences)
 //
 
 import AVFoundation
@@ -41,8 +42,14 @@ public class KokoroAudioUnit: AVSpeechSynthesisProviderAudioUnit {
     private var voiceEmbeddings: [String: MLXArray] = [:]
     private var blendedEmbeddings: [String: MLXArray] = [:]
     private var lastAppliedCacheLimitMB: Int = -1
+    private var fadeTableCache: [Int: [Float]] = [:]
 
     private static let sampleRate: Double = 24_000 // KokoroTTS.Constants.samplingRate
+
+    private static let breathBoundaryWords: Set<String> = [
+        "and", "but", "or", "so", "because", "while", "when", "which",
+        "that", "with", "from", "into", "for", "where", "without", "before", "after"
+    ]
 
     private static func samples(forMilliseconds ms: Double) -> Int {
         Int((ms / 1000.0) * sampleRate)
@@ -156,7 +163,9 @@ public class KokoroAudioUnit: AVSpeechSynthesisProviderAudioUnit {
         guard targetMB != lastAppliedCacheLimitMB else { return }
         let limitBytes = targetMB * 1024 * 1024
         MLX.GPU.set(cacheLimit: limitBytes)
-        if lastAppliedCacheLimitMB != -1 {
+        // Only flush Metal cache when lowering the limit on a profile switch;
+        // never thrash the allocator between normal utterances.
+        if lastAppliedCacheLimitMB != -1 && targetMB < lastAppliedCacheLimitMB {
             MLX.GPU.clearCache()
         }
         lastAppliedCacheLimitMB = targetMB
@@ -195,7 +204,6 @@ public class KokoroAudioUnit: AVSpeechSynthesisProviderAudioUnit {
         }
         MLX.eval(combined)
 
-        // Bound custom cache size so slider scrubbing doesn't grow unboundedly.
         if blendedEmbeddings.count > 32 {
             blendedEmbeddings = blendedEmbeddings.filter { !$0.key.hasPrefix("custom:") }
         }
@@ -233,6 +241,7 @@ public class KokoroAudioUnit: AVSpeechSynthesisProviderAudioUnit {
     private func runStreamingSynthesis(text: String, voiceIdentifier: String, requestedSpeed: Float,
                                        request: AVSpeechSynthesisProviderRequest, generation gen: Int,
                                        requestT0: CFAbsoluteTime) {
+        guard isCurrent(gen) else { return }
         producerWritten = 0
 
         // Live IPC: mtime-checked reload of ~/Library/Application Support/KokoroVoice/config.json
@@ -296,10 +305,7 @@ public class KokoroAudioUnit: AVSpeechSynthesisProviderAudioUnit {
             )
         }
 
-        if profile == .ultraLow {
-            MLX.GPU.clearCache()
-        }
-
+        guard isCurrent(gen) else { return }
         let wallSec = CFAbsoluteTimeGetCurrent() - requestT0
         let audioSec = Double(producerWritten) / Self.sampleRate
         let rtf = wallSec / max(audioSec, 0.001)
@@ -325,19 +331,21 @@ public class KokoroAudioUnit: AVSpeechSynthesisProviderAudioUnit {
                 text: chunk.text,
                 speed: speed
             )
-            let (trimmed, leadingRemoved) = Self.capEdgeSilence(
+            // Abort immediately if cancelled during synthesis so no stale samples are written.
+            guard isCurrent(gen) else { return 0 }
+
+            let baseFrame = producerWritten
+            let (written, leadingRemoved) = appendTrimmedAndPolished(
                 rawAudio,
                 leadingCap: Self.samples(forMilliseconds: profile.leadingSilenceMs),
                 trailingCap: chunk.trailingCapSamples,
-                fadeSamples: Self.samples(forMilliseconds: profile.seamFadeMs)
+                fadeSamples: Self.samples(forMilliseconds: profile.seamFadeMs),
+                generation: gen
             )
-            let audio = Self.softClip(trimmed)
-            let baseFrame = producerWritten
-            let written = appendSamples(audio, generation: gen)
             if ttfaMs == nil && written > 0 {
                 ttfaMs = (CFAbsoluteTimeGetCurrent() - requestT0) * 1000.0
             }
-            if let tokens {
+            if let tokens, isCurrent(gen) {
                 emitWordMarkers(
                     tokens,
                     request: request,
@@ -353,6 +361,7 @@ public class KokoroAudioUnit: AVSpeechSynthesisProviderAudioUnit {
             let clauseCap = Self.samples(forMilliseconds: profile.clauseTrailingMs)
             var produced = 0
             for (idx, piece) in pieces.enumerated() {
+                guard isCurrent(gen) else { return produced }
                 let trailing = (idx == pieces.count - 1) ? chunk.trailingCapSamples : clauseCap
                 let subChunk = SpeechChunk(text: piece, trailingCapSamples: trailing)
                 produced += synthesizeChunk(
@@ -385,6 +394,7 @@ public class KokoroAudioUnit: AVSpeechSynthesisProviderAudioUnit {
                                  startFrame: Int, generation gen: Int) {
         guard let block = speechSynthesisOutputMetadataBlock, isCurrent(gen) else { return }
         var markers: [AVSpeechSynthesisMarker] = []
+        markers.reserveCapacity(tokens.count)
         for token in tokens {
             guard let startTs = token.start_ts,
                   let range = Self.advanceSSMLRange(for: token.text, in: ssml, cursor: &ssmlCursor)
@@ -418,28 +428,90 @@ public class KokoroAudioUnit: AVSpeechSynthesisProviderAudioUnit {
         cond.lock(); cond.broadcast(); cond.unlock()
     }
 
-    // MARK: - Producer side (synthQueue)
+    // MARK: - Producer side & Zero-Copy In-Place Audio DSP (synthQueue)
 
     private func isCurrent(_ gen: Int) -> Bool {
         gen == generation.load(ordering: .acquiring)
     }
 
-    @discardableResult
-    private func appendSamples(_ samples: [Float], generation gen: Int) -> Int {
-        guard !samples.isEmpty, gen == generation.load(ordering: .acquiring) else { return 0 }
-        let n = min(samples.count, Self.audioCapacity - producerWritten)
-        if n > 0 {
-            samples.withUnsafeBufferPointer { src in
-                (audioBuffer + producerWritten).update(from: src.baseAddress!, count: n)
-            }
-            producerWritten += n
-            availableCount.store(producerWritten, ordering: .releasing)
-            cond.lock(); cond.signal(); cond.unlock()
+    private func raisedCosineRamp(length: Int) -> [Float] {
+        if let cached = fadeTableCache[length] { return cached }
+        var ramp = [Float](repeating: 1.0, count: length)
+        let denom = Float(max(length - 1, 1))
+        for i in 0..<length {
+            ramp[i] = 0.5 * (1.0 - cosf(Float.pi * Float(i) / denom))
         }
-        if n < samples.count {
+        fadeTableCache[length] = ramp
+        return ramp
+    }
+
+    /// Scans edge silence bounds, applies cached raised-cosine seam fades and fast `tanhf`
+    /// soft-clipping in a single zero-copy pass directly into `audioBuffer + producerWritten`.
+    private func appendTrimmedAndPolished(_ rawAudio: [Float], leadingCap: Int, trailingCap: Int,
+                                          fadeSamples: Int, generation gen: Int) -> (written: Int, leadingRemoved: Int) {
+        let n = rawAudio.count
+        guard n > 0, isCurrent(gen) else { return (0, 0) }
+
+        let threshold: Float = 0.01
+        var start = 0
+        var end = n - 1
+
+        rawAudio.withUnsafeBufferPointer { src in
+            guard let base = src.baseAddress else { return }
+            var firstVoice = 0
+            while firstVoice < n && abs(base[firstVoice]) < threshold { firstVoice += 1 }
+            if firstVoice < n {
+                var lastVoice = n - 1
+                while lastVoice > firstVoice && abs(base[lastVoice]) < threshold { lastVoice -= 1 }
+                start = max(0, firstVoice - leadingCap)
+                end = min(n - 1, lastVoice + trailingCap)
+            }
+        }
+
+        let trimmedLen = end - start + 1
+        let availableSpace = Self.audioCapacity - producerWritten
+        let count = min(trimmedLen, availableSpace)
+        guard count > 0, isCurrent(gen) else { return (0, start) }
+
+        let fade = min(fadeSamples, count / 2)
+        let applyStartFade = (start > 0 && fade > 1)
+        let applyEndFade = (end < n - 1 && fade > 1)
+        let ramp: [Float] = (applyStartFade || applyEndFade) ? raisedCosineRamp(length: fade) : []
+
+        let knee: Float = 0.95
+        let headroom: Float = 0.05
+        let invHeadroom: Float = 20.0
+        let dst = audioBuffer + producerWritten
+
+        rawAudio.withUnsafeBufferPointer { src in
+            guard let base = src.baseAddress else { return }
+            let srcStart = base + start
+            for i in 0..<count {
+                var s = srcStart[i]
+                if applyStartFade && i < fade {
+                    s *= ramp[i]
+                }
+                if applyEndFade && i >= count - fade {
+                    s *= ramp[count - 1 - i]
+                }
+                let a = abs(s)
+                if a > knee {
+                    let sign: Float = s < 0 ? -1.0 : 1.0
+                    s = sign * (knee + headroom * tanhf((a - knee) * invHeadroom))
+                }
+                dst[i] = s
+            }
+        }
+
+        guard isCurrent(gen) else { return (0, start) }
+        producerWritten += count
+        availableCount.store(producerWritten, ordering: .releasing)
+        cond.lock(); cond.signal(); cond.unlock()
+
+        if count < trimmedLen {
             Self.logger.warning("KokoroVoice: playback buffer full at \(Self.audioCapacity / Int(Self.sampleRate), privacy: .public)s — truncating utterance")
         }
-        return n
+        return (count, start)
     }
 
     private func finishSynthesis(generation gen: Int) {
@@ -448,7 +520,7 @@ public class KokoroAudioUnit: AVSpeechSynthesisProviderAudioUnit {
         cond.lock(); cond.broadcast(); cond.unlock()
     }
 
-    // MARK: - Dual-budget text chunking
+    // MARK: - Dual-budget text chunking (prosody-safe opening split)
 
     private static func chunks(for text: String, profile: LatencyProfile) -> [SpeechChunk] {
         let paragraphs = text.components(separatedBy: "\n\n")
@@ -478,7 +550,7 @@ public class KokoroAudioUnit: AVSpeechSynthesisProviderAudioUnit {
 
             for (sIndex, sentence) in sentences.enumerated() {
                 if pIndex == 0 && sIndex == 0 {
-                    // Opening sentence: split at early clause boundary if long for snappy TTFA.
+                    // Opening sentence: split at early clause/phrase boundary if long for snappy TTFA.
                     if let (head, tail) = splitOpeningClauseIfNeeded(sentence, profile: profile) {
                         paraChunks.append(SpeechChunk(text: head, trailingCapSamples: clauseCap))
                         buffer = tail
@@ -512,6 +584,7 @@ public class KokoroAudioUnit: AVSpeechSynthesisProviderAudioUnit {
         let upper = min(profile.firstChunkChars, chars.count - 1)
         guard profile.firstClauseMinIndex < upper else { return nil }
 
+        // 1. Prefer explicit clause punctuation within the opening window.
         for idx in profile.firstClauseMinIndex...upper {
             if clauseBreaks.contains(chars[idx]) {
                 let head = String(chars[0...idx]).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -521,9 +594,27 @@ public class KokoroAudioUnit: AVSpeechSynthesisProviderAudioUnit {
                 }
             }
         }
-        // In Ultra-Low mode, if no punctuation appears in the opening clause window,
-        // split cleanly at the nearest word boundary so VoiceOver/UI feedback starts fast.
-        if profile == .ultraLow {
+
+        // 2. Prosody-safe natural breath/conjunction word boundary (split BEFORE the word).
+        for idx in stride(from: upper, through: profile.firstClauseMinIndex, by: -1) {
+            if chars[idx] == " " {
+                var wEnd = idx + 1
+                while wEnd < chars.count && chars[wEnd].isLetter { wEnd += 1 }
+                if wEnd > idx + 1 {
+                    let word = String(chars[(idx + 1)..<wEnd]).lowercased()
+                    if breathBoundaryWords.contains(word) {
+                        let head = String(chars[0..<idx]).trimmingCharacters(in: .whitespacesAndNewlines)
+                        let tail = String(chars[(idx + 1)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !head.isEmpty && !tail.isEmpty {
+                            return (head, tail)
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Space fallback for ultra-low mode or very long comma-less sentences (>120 chars in balanced).
+        if profile == .ultraLow || (profile == .balanced && sentence.count > 120) {
             for idx in stride(from: upper, through: profile.firstClauseMinIndex, by: -1) {
                 if chars[idx] == " " {
                     let head = String(chars[0..<idx]).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -573,57 +664,6 @@ public class KokoroAudioUnit: AVSpeechSynthesisProviderAudioUnit {
         let first = String(chars[0..<cut]).trimmingCharacters(in: .whitespacesAndNewlines)
         let second = String(chars[cut...]).trimmingCharacters(in: .whitespacesAndNewlines)
         return [first, second].filter { !$0.isEmpty }
-    }
-
-    // MARK: - Audio polish (edge trim, raised-cosine seam fades, soft clipper)
-
-    private static func capEdgeSilence(_ audio: [Float], leadingCap: Int, trailingCap: Int,
-                                       fadeSamples: Int) -> (audio: [Float], leadingRemoved: Int) {
-        let threshold: Float = 0.01
-        let n = audio.count
-        guard n > 0 else { return (audio, 0) }
-        var firstVoice = 0
-        while firstVoice < n, abs(audio[firstVoice]) < threshold { firstVoice += 1 }
-        guard firstVoice < n else { return (audio, 0) }
-        var lastVoice = n - 1
-        while lastVoice > firstVoice, abs(audio[lastVoice]) < threshold { lastVoice -= 1 }
-
-        let start = max(0, firstVoice - leadingCap)
-        let end = min(n - 1, lastVoice + trailingCap)
-        var slice = (start == 0 && end == n - 1) ? audio : Array(audio[start...end])
-
-        let m = slice.count
-        let fade = min(fadeSamples, m / 2)
-        if fade > 1 {
-            if start > 0 {
-                for i in 0..<fade {
-                    let w = 0.5 * (1.0 - cos(Float.pi * Float(i) / Float(fade - 1)))
-                    slice[i] *= w
-                }
-            }
-            if end < n - 1 {
-                for i in 0..<fade {
-                    let w = 0.5 * (1.0 - cos(Float.pi * Float(i) / Float(fade - 1)))
-                    slice[m - 1 - i] *= w
-                }
-            }
-        }
-        return (slice, start)
-    }
-
-    private static func softClip(_ input: [Float]) -> [Float] {
-        let knee: Float = 0.95
-        let headroom: Float = 0.05
-        var out = input
-        for i in 0..<out.count {
-            let s = out[i]
-            let a = abs(s)
-            if a > knee {
-                let sign: Float = s < 0 ? -1.0 : 1.0
-                out[i] = sign * (knee + headroom * Float(tanh(Double((a - knee) / headroom))))
-            }
-        }
-        return out
     }
 
     // MARK: - Rendering (consumer side)

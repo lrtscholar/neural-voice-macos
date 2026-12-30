@@ -88,7 +88,7 @@ fi
 echo "==> 3/7 Generating KokoroVoice.xcodeproj via xcodegen..."
 xcodegen generate
 
-echo "==> 4/7 Building Release app v2.0.0 (20) (ad-hoc signed, ENABLE_HARDENED_RUNTIME=NO)..."
+echo "==> 4/7 Building Release app v2.1.0 (21) (ad-hoc signed, ENABLE_HARDENED_RUNTIME=NO)..."
 # Seed SPM SourcePackages from existing local KokoroVoice checkout if available to skip redundant clones
 SPM_CACHE_SRC="/Users/lemarothompson/Downloads/KokoroVoice/.build/DerivedData/SourcePackages"
 SPM_EXTRA_ARGS=()
@@ -259,5 +259,5 @@ SelfTestRunner().run(voice: heart)
 SWIFT
 
 echo
-echo "KokoroVoice v2.0.0 (20) installed and verified!"
+echo "KokoroVoice v2.1.0 (21) installed and verified!"
 echo "Open System Settings -> Accessibility -> Spoken Content -> System voice -> ${DEFAULT_VOICE_NAME}"

@@ -1,4 +1,4 @@
-# KokoroVoice v2.0 — Native Mac Edition (`neural-voice-macos`)
+# KokoroVoice v2.1 — Native Mac Edition (`neural-voice-macos`)
 
 **100% native, 100% offline Apple Silicon neural System Voice for macOS.**
 
@@ -10,14 +10,34 @@ Zero Python, zero local HTTP servers, zero network entitlements, zero cross-plat
   - **Kokoro Heart Natural** (`0.72 af_heart + 0.28 af_bella`, `en-US` — default)
   - **Kokoro Heart**, **Kokoro Bella**, **Kokoro Michael Natural** (`0.65 am_michael + 0.35 am_fenrir`), **Kokoro Michael**, **Kokoro Nicole**, **Kokoro Emma (UK)**, **Kokoro George (UK)**
   - **Kokoro Custom** (`com.vicnaum.kokorovoice.custom`) — live 2-speaker voice blender across **all 28 speakers** in `voices.npz`, with live blend ratio (`0–100%`), base pace (`0.75–1.35×`), and accent (`en-US` / `en-GB`)
+- **Custom Low-Latency Apple Silicon `KokoroSwift` Engine (`Packages/KokoroSwift/`)**:
+  - Eliminates **~300–650 per-phoneme / per-frame GPU→CPU `.item()` sync barriers per chunk** via a single bulk duration readback + O(C × T) `MLX.take` gather alignment (replacing dense one-hot alignment matrices and matmuls) and zero-sync CPU timestamp prediction.
+  - Pre-fuses all **~85 `ConvWeighted` layers** (L2 weight-norm, transpose, and bias reshape) once at init, pre-transposes all **5 BiLSTMs** with fused biases and O(N) backward pass, caches FP32 STFT/iSTFT Hanning windows, and caches both US & UK Misaki G2P dictionaries.
+  - Zero-copy in-place Audio DSP (`KokoroAudioUnit.swift`): scans silence bounds, applies cached raised-cosine seam fades and fast `tanhf` soft-clipping directly into the lock-free playback buffer.
+  - Prosody-safe opening split: splits long comma-less sentences at natural conjunction/breath word boundaries before falling back to spaces.
 - **True Live Sandboxed IPC** (`~/Library/Application Support/KokoroVoice/config.json`):
   - Uses POSIX `getpwuid(getuid())` + atomic JSON writes + `mtime`-checked reload on every utterance so changes made in the Main Window or Menu Bar Extra take effect immediately inside `KokoroVoiceExtension.appex` with zero restarts.
 - **3 Native Apple Silicon Efficiency & Latency Profiles**:
-  - **Ultra-Low (`ultra-low`)**: `48`-char opening clause, `160`-char max chunk, `10 ms` lead, `150 ms` sentence pause, `64 MB` `MLX.GPU` cache cap + post-utterance cache reclaim (ideal for VoiceOver & low-RAM Macs)
+  - **Ultra-Low (`ultra-low`)**: `48`-char opening clause, `160`-char max chunk, `10 ms` lead, `150 ms` sentence pause, `64 MB` `MLX.GPU` cache cap (ideal for VoiceOver & low-RAM Macs)
   - **Balanced (`balanced`, default)**: `90`-char opening clause, `280`-char max chunk, `20 ms` lead, `240 ms` sentence pause, `420 ms` paragraph pause, `256 MB` `MLX.GPU` cache cap
   - **Studio (`studio`)**: `180`-char opening clause, `420`-char max chunk, `35 ms` lead, `300 ms` sentence pause, `520 ms` paragraph pause, `512 MB` `MLX.GPU` cache cap (books & long-form narration)
 - **Native macOS Menu Bar Extra**: 1-click Latency Profile switching, active voice / custom blend picker, **Speak Clipboard**, last TTFA/RTF readout, and quick link to Spoken Content settings.
 - **100% Offline Privacy**: Strictly sandboxed (`com.apple.security.app-sandbox: true`) with **no** `com.apple.security.network.client` entitlement.
+
+## Measured M5 Max Performance (v2.0.0 → v2.1.0)
+
+Live end-to-end `AVSpeechSynthesizer.write` warm benchmarks on Apple M5 Max (`Kokoro Heart Natural`, `24,000 Hz`, exact FP32 quality, zero `retryFallbackVoice`):
+
+| Workload | Profile | v2.0.0 TTFA | v2.1.0 TTFA | Speedup | v2.1.0 RTF |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Short UI alert (~4 words) | Balanced | 77.7 ms | **42.2 ms** | **1.84×** | 0.043 (23× RT) |
+| Medium sentence (~18 words) | Ultra-Low | — | **119.1 ms** | — | 0.045 (22× RT) |
+| Medium sentence (~18 words) | Balanced | 212.6 ms | **143.0 ms** | **1.49×** | **0.030 (33× RT)** |
+| Long comma-less (~30 words) | Balanced | 418.0 ms | **88.9 ms** | **4.70×** | 0.033 (30× RT) |
+| Long comma-less (~30 words) | Ultra-Low | — | **103.2 ms** | — | **0.027 (37× RT)** |
+| Multi-paragraph (~25 s audio) | Ultra-Low | 165.1 ms | **94.0 ms** | **1.76×** | 0.032 (32× RT) |
+| Multi-paragraph (~25 s audio) | Balanced | 190.7 ms | **147.6 ms** | **1.29×** | 0.036 (28× RT) |
+| Multi-paragraph (~25 s audio) | Studio | 405.7 ms | **205.1 ms** | **1.98×** | **0.027 (37× RT)** |
 
 ## Requirements
 
@@ -53,12 +73,13 @@ To also install a Login LaunchAgent so the Menu Bar Extra & AudioUnit stay warm 
 
 ## Architecture
 
+- `Packages/KokoroSwift/` — Local optimized KokoroSwift package (MIT, attributed to `mlalma/kokoro-ios` & `vicnaum/kokoro-ios`).
 - `Shared/KokoroConfig.swift` — Codable `config.json` IPC model (`LatencyProfile`, `CustomVoiceConfig`, all 28 `KokoroSpeaker` entries, `KokoroConfigStore` with POSIX real-home resolution & `mtime` caching).
-- `Extension/KokoroAudioUnit.swift` — Lock-free real-time `AVSpeechSynthesisProviderAudioUnit`, background FP32 warm-up, dynamic `MLX.GPU.set(cacheLimit:)`, dual-budget chunker, raised-cosine seam fades, `tanh` soft-clipper, and `OSLog` telemetry.
+- `Extension/KokoroAudioUnit.swift` — Lock-free real-time `AVSpeechSynthesisProviderAudioUnit`, background FP32 warm-up, dynamic `MLX.GPU.set(cacheLimit:)`, prosody-safe dual-budget chunker, zero-copy in-place DSP, and `OSLog` telemetry.
 - `Extension/VoiceManifest.swift` — 9 registered system voices including live-tunable `Kokoro Custom`.
 - `Extension/SSML.swift` — SSML & prosody rate parser + natural symbol/URL/paragraph text normalizer.
 - `App/KokoroVoiceApp.swift`, `App/KokoroAppState.swift`, `App/ContentView.swift` — Native SwiftUI Main Window + `MenuBarExtra`.
 
 ## License
 
-MIT (see [LICENSE](LICENSE)). Kokoro-82M weights are Apache-2.0.
+MIT (see [LICENSE](LICENSE)). Kokoro-82M weights are Apache-2.0. Vendored `Packages/KokoroSwift/` retains its original MIT license and attribution to `mlalma/kokoro-ios` and `vicnaum/kokoro-ios`.
