@@ -82,13 +82,18 @@ To also install a Login LaunchAgent so the Menu Bar Extra & AudioUnit stay warm 
 ./uninstall.sh
 ```
 
+## Research & LLM Engineering Handoff
+
+- [docs/APPLE_SILICON_PROFILING_AND_HANDOFF.md](docs/APPLE_SILICON_PROFILING_AND_HANDOFF.md) — M5 Max profiling breakdown, P0–P2 `KokoroSwift` optimizations, verified macOS 15–27 AudioUnit gotchas, and next-step opportunities for future LLMs.
+- [docs/OPEN_SOURCE_TTS_STT_DECISION_GUIDE_DEC_2026.md](docs/OPEN_SOURCE_TTS_STT_DECISION_GUIDE_DEC_2026.md) — Complete December 2026 Open-Source TTS & STT Model Decision Guide (license gates, 5-device memory/Jetsam constraints, and fleet topologies).
+
 ## Architecture
 
 - `Packages/KokoroSwift/` — Local optimized KokoroSwift package (MIT, attributed to `mlalma/kokoro-ios` & `vicnaum/kokoro-ios`).
-- `Shared/KokoroConfig.swift` — Codable `config.json` IPC model (`LatencyProfile`, `CustomVoiceConfig`, all 28 `KokoroSpeaker` entries, `KokoroConfigStore` with POSIX real-home resolution & `mtime` caching).
+- `Shared/KokoroConfig.swift` — Codable `config.json` IPC model (`LatencyProfile`, `VoiceTuningSettings`, `AccuracySettings`, `CustomVoiceConfig`, all 28 `KokoroSpeaker` entries, `KokoroConfigStore` with POSIX real-home resolution & `mtime` caching).
 - `Extension/KokoroAudioUnit.swift` — Lock-free real-time `AVSpeechSynthesisProviderAudioUnit`, background FP32 warm-up, dynamic `MLX.GPU.set(cacheLimit:)`, prosody-safe dual-budget chunker, zero-copy in-place DSP, and `OSLog` telemetry.
 - `Extension/VoiceManifest.swift` — 9 registered system voices including live-tunable `Kokoro Custom`.
-- `Extension/SSML.swift` — SSML & prosody rate parser + natural symbol/URL/paragraph text normalizer.
+- `Extension/SSML.swift` — SSML & prosody rate parser + configurable accuracy normalization (units, currency, versions, acronyms, code identifiers, custom pronunciation dictionary).
 - `App/KokoroVoiceApp.swift`, `App/KokoroAppState.swift`, `App/ContentView.swift` — Native SwiftUI Main Window + `MenuBarExtra`.
 
 ## License
